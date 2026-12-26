@@ -4,11 +4,15 @@ A SOCKS5 proxy for Android that pins outbound traffic to the cellular network.
 Project directory is still `xlink/` (kept for git history); the Gradle project,
 Android package, and brand are all `DataProxy` / `com.dataproxy`.
 
-Latest released version is **v1.4** (versionCode 9; `versionName` is the bare
-string `"1.4"`, not `"1.4.0"`). It makes the connection admission cap
-configurable from the Home Active tile (0 = unlimited, contributed by @NickLD
-in PR #3) and is the first release signed with the **new signing key** (see
-Release process).
+Latest released version is **v1.5** (versionCode 10; `versionName` is the bare
+string `"1.5"`, not `"1.5.0"`). It adds an optional HTTP proxy listener and a
+choice of outbound network (contributed by @jerry155756294 in PR #4, see the
+HTTP proxy section). Contributors are credited in the README's **Contributors**
+section and in the release notes; add new ones to both.
+
+v1.4 (versionCode 9) made the connection admission cap configurable from the
+Home Active tile (0 = unlimited, contributed by @NickLD in PR #3) and was the
+first release signed with the **new signing key** (see Release process).
 
 v1.3 (versionCode 8) hardened the data path: stopping the proxy
 now force-closes live tunnels, the accept loop survives transient errors, there
@@ -135,9 +139,9 @@ These are load-bearing, break them and the app stops working.
   re-registered is fine. **Don't reintroduce per-cycle recreation.**
 - **`fullCleanup()` is called on BOTH start and stop.** `ProxyService` has
   a single helper that cancels every job (including the `startJob` that
-  wraps `awaitAvailable`), stops the server, calls `cellular.stop()`,
+  wraps `awaitAvailable`), stops both servers, stops the outbound network,
   resets the registry/sampler, and releases the wake lock. It runs at the
-  top of `startProxy` *before* `cellular.start()` and again inside
+  top of `startProxy` *before* the network is started and again inside
   `stopProxy`. Without the start-side call, a leftover `awaitAvailable`
   watcher from a partially-aborted previous cycle could fire `onAvailable`
   after the new launch had already built a `Socks5Server`, racing them on
@@ -214,7 +218,7 @@ These are load-bearing, break them and the app stops working.
 
 ## DNS (v1.3)
 
-- **`CellularDnsResolver` is the only resolver on the data path.** It sends A
+- **`CellularDnsResolver` is the only resolver in cellular mode.** It sends A
   and AAAA queries itself, over a `DatagramSocket` bound to the cellular
   `Network`, to the servers in that network's `LinkProperties`. There is no
   configurable resolver and no fallback to the platform one; the single
@@ -254,6 +258,44 @@ These are load-bearing, break them and the app stops working.
   `ProxyService.currentAuthConfig()` on each new connection so toggling
   doesn't need a proxy restart. When disabled, only method 0x00 (no-auth)
   is offered; when enabled, only 0x02 (user/pass).
+
+## HTTP proxy & outbound network (v1.5)
+
+Contributed by @jerry155756294 in PR #4, then reworked. Both are off by default:
+an upgrade behaves exactly like v1.4 until the user changes something.
+
+- **`ProxyNetworkProvider` is the outbound network**, one implementation per
+  kind. `CellularNetworkProvider` implements it directly, so cellular mode runs
+  the same code as v1.4; `PlatformNetworkProvider` covers Wi-Fi and Auto
+  (Android's default network). Don't wrap the cellular one in something that
+  mirrors its state: the PR did, and it lost the `awaitAvailable` fallback.
+- **All providers are lazy singletons on `ProxyService`**, for the same reason as
+  the `CellularNetworkProvider` invariant above. `outbound` is whichever one the
+  current cycle started, and it is what `fullCleanup()` stops.
+- **Set the `Requesting` state before registering a callback, never after.** The
+  callback runs on another thread and can win.
+- **Only cellular uses `CellularDnsResolver`.** The other modes use
+  `Network.getAllByName`, so that Private DNS and VPNs are respected.
+- **`HttpProxyServer` is a separate listener on its own port** (`http_port`,
+  default 8080) with the same lifecycle as `Socks5Server`. Fix accept-loop or
+  teardown bugs in both.
+- **`ConnectionLimiter` is shared by both listeners and rebuilt every cycle.**
+  Per-listener counters admitted twice the cap shown on the Active tile.
+- **A plain HTTP request must keep reading the client after the body is sent**
+  (`sendBodyThenWatchClient`). Nothing else notices the client leaving, and each
+  abandoned request would hold a connection slot.
+- **Request URLs are split by hand, not with `java.net.URI`**, which rejects
+  `|`, `{}` and `[]` that browsers send unescaped.
+- **Port fields save on every keystroke, so the view model must not refuse a
+  value for clashing.** Refusing saved the prefix (typing 1080 stored 108). The
+  screen warns and `ProxyService` refuses to start.
+- **`startProxy` calls `startForegroundNow` before any early return**, otherwise a
+  boot start crashes with `ForegroundServiceDidNotStartInTimeException`.
+- **Home must name the real network.** Outside cellular mode the subtitle and
+  the header indicator show the mode, not the carrier.
+
+Unit tests cover the parser and both listeners over loopback. Run them with the
+Gradle command above and `:app:testDebugUnitTest`.
 
 ## UI conventions
 
