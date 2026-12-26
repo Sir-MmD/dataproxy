@@ -10,7 +10,7 @@ import android.os.Build
 import android.os.IBinder
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import com.dataproxy.network.CellularNetworkProvider
+import com.dataproxy.network.ProxyNetworkProvider
 import com.dataproxy.network.NetworkMode
 import com.dataproxy.network.CellularTechMonitor
 import com.dataproxy.network.NetworkInterfaceLister
@@ -72,8 +72,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val rates: StateFlow<SpeedSampler.Rates> = _rates.asStateFlow()
 
     private val _cellular =
-        MutableStateFlow<CellularNetworkProvider.State>(CellularNetworkProvider.State.Idle)
-    val cellular: StateFlow<CellularNetworkProvider.State> = _cellular.asStateFlow()
+        MutableStateFlow<ProxyNetworkProvider.State>(ProxyNetworkProvider.State.Idle)
+    val cellular: StateFlow<ProxyNetworkProvider.State> = _cellular.asStateFlow()
 
     private val techMonitor = CellularTechMonitor(app).also { it.start(viewModelScope) }
     val cellularTech: StateFlow<CellularTechMonitor.TechState> = techMonitor.state
@@ -158,6 +158,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         _interfaces.value = NetworkInterfaceLister.list()
     }
 
+    /** Listener and network settings are fixed for the length of a run. */
     private fun settingsUnlocked(): Boolean =
         _serviceState.value is ProxyService.State.Stopped ||
             _serviceState.value is ProxyService.State.Error
@@ -169,19 +170,25 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun selectPort(p: Int) {
-        if (!settingsUnlocked() || p !in 1..65535 || (_httpEnabled.value && p == _httpPort.value)) return
+        if (!settingsUnlocked() || p !in 1..65535) return
         _port.value = p
         prefs.edit().putInt(ProxyService.PREF_PORT, p).apply()
     }
 
+    /**
+     * Accepts the SOCKS5 port too. The field reports every keystroke, so
+     * refusing a clash here would leave the prefix saved instead (typing 1080
+     * stores 108) while the field still shows 1080. The screen warns about the
+     * clash and ProxyService refuses to start with it.
+     */
     fun selectHttpPort(p: Int) {
-        if (!settingsUnlocked() || p !in 1..65535 || p == _port.value) return
+        if (!settingsUnlocked() || p !in 1..65535) return
         _httpPort.value = p
         prefs.edit().putInt(ProxyService.PREF_HTTP_PORT, p).apply()
     }
 
     fun setHttpEnabled(enabled: Boolean) {
-        if (!settingsUnlocked() || (enabled && _port.value == _httpPort.value)) return
+        if (!settingsUnlocked()) return
         _httpEnabled.value = enabled
         prefs.edit().putBoolean(ProxyService.PREF_HTTP_ENABLED, enabled).apply()
     }

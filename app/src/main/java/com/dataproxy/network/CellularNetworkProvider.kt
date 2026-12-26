@@ -22,13 +22,13 @@ import kotlin.coroutines.resume
  * The proxy listens on the WiFi/LAN side; every outbound socket it creates is
  * bound here with [bindSocket], forcing the egress over cellular.
  */
-class CellularNetworkProvider(context: Context) {
+class CellularNetworkProvider(context: Context) : ProxyNetworkProvider {
 
     private val cm = context.applicationContext
         .getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
 
-    private val _state = MutableStateFlow<State>(State.Idle)
-    val state: StateFlow<State> = _state.asStateFlow()
+    private val _state = MutableStateFlow<ProxyNetworkProvider.State>(ProxyNetworkProvider.State.Idle)
+    override val state: StateFlow<ProxyNetworkProvider.State> = _state.asStateFlow()
 
     @Volatile
     private var cellular: Network? = null
@@ -49,21 +49,21 @@ class CellularNetworkProvider(context: Context) {
             // network handle. No code path in this app uses JVM-default
             // DNS, so dropping the process binding doesn't open a leak.
             cellular = network
-            _state.value = State.Available(network)
+            _state.value = ProxyNetworkProvider.State.Available(network)
             Log.d(TAG, "cellular available: $network")
         }
 
         override fun onLost(network: Network) {
             if (cellular == network) {
                 cellular = null
-                _state.value = State.Lost
+                _state.value = ProxyNetworkProvider.State.Lost
                 Log.d(TAG, "cellular lost: $network")
             }
         }
 
         override fun onUnavailable() {
             cellular = null
-            _state.value = State.Unavailable
+            _state.value = ProxyNetworkProvider.State.Unavailable
             Log.w(TAG, "cellular unavailable")
         }
 
@@ -75,26 +75,34 @@ class CellularNetworkProvider(context: Context) {
     private var registered = false
 
     @Synchronized
-    fun start() {
+    override fun start() {
         if (registered) return
         val request = NetworkRequest.Builder()
             .addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR)
             .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
             .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)
             .build()
-        cm.requestNetwork(request, callback)
+        // Before the request, never after: the callback runs on another thread
+        // and, with cellular already up, can beat a later write, leaving the
+        // state stuck on Requesting with a working network.
+        _state.value = ProxyNetworkProvider.State.Requesting
+        try {
+            cm.requestNetwork(request, callback)
+        } catch (t: Throwable) {
+            _state.value = ProxyNetworkProvider.State.Idle
+            throw t
+        }
         registered = true
-        _state.value = State.Requesting
         Log.d(TAG, "requested cellular network")
     }
 
     @Synchronized
-    fun stop() {
+    override fun stop() {
         if (!registered) return
         runCatching { cm.unregisterNetworkCallback(callback) }
         registered = false
         cellular = null
-        _state.value = State.Idle
+        _state.value = ProxyNetworkProvider.State.Idle
         Log.d(TAG, "released cellular network")
     }
 
@@ -106,7 +114,7 @@ class CellularNetworkProvider(context: Context) {
     }
 
     /** Suspend until cellular is up, or return null on [timeoutMs]. */
-    suspend fun awaitAvailable(timeoutMs: Long = 10_000L): Network? = withTimeoutOrNull(timeoutMs) {
+    override suspend fun awaitAvailable(timeoutMs: Long): Network? = withTimeoutOrNull(timeoutMs) {
         cellular?.let { return@withTimeoutOrNull it }
         suspendCancellableCoroutine<Network?> { cont ->
             val watcher = object : ConnectivityManager.NetworkCallback() {
@@ -142,7 +150,7 @@ class CellularNetworkProvider(context: Context) {
      * expected to try them in order, since a censoring carrier routinely
      * returns one blackholed address alongside working ones.
      */
-    fun resolveAll(host: String): List<java.net.InetAddress> = dns.resolve(host)
+    override fun resolveAll(host: String): List<java.net.InetAddress> = dns.resolve(host)
 
     /** Single-address convenience for callers that cannot iterate. */
     fun resolveHost(host: String): java.net.InetAddress? = resolveAll(host).firstOrNull()
@@ -156,7 +164,7 @@ class CellularNetworkProvider(context: Context) {
      * instead of a resolve failure, which invites the client to look the name
      * up again on a network we do not control.
      */
-    fun hasIpv6(): Boolean {
+    override fun hasIpv6(): Boolean {
         val net = cellular ?: return false
         val lp = runCatching { cm.getLinkProperties(net) }.getOrNull() ?: return false
         return lp.linkAddresses.any {
@@ -174,7 +182,7 @@ class CellularNetworkProvider(context: Context) {
      * waiting for a finalizer that heap-pressure-driven GC may never run in
      * time to beat RLIMIT_NOFILE.
      */
-    fun createBoundSocket(): Socket {
+    override fun createBoundSocket(): Socket {
         val socket = Socket()
         try {
             bindSocket(socket)
@@ -200,7 +208,7 @@ class CellularNetworkProvider(context: Context) {
      * IllegalStateException while the service is Paused, which is exactly when
      * a UDP client is retrying ASSOCIATE once a second.
      */
-    fun createBoundDatagramSocket(): DatagramSocket {
+    override fun createBoundDatagramSocket(): DatagramSocket {
         val socket = DatagramSocket()
         try {
             bindDatagram(socket)
@@ -209,14 +217,6 @@ class CellularNetworkProvider(context: Context) {
             throw t
         }
         return socket
-    }
-
-    sealed interface State {
-        data object Idle : State
-        data object Requesting : State
-        data class Available(val network: Network) : State
-        data object Lost : State
-        data object Unavailable : State
     }
 
     companion object {

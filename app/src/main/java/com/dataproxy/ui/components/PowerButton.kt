@@ -49,6 +49,8 @@ enum class PowerState { Off, Starting, On, Paused, Error }
 fun PowerButton(
     state: PowerState,
     statusLabel: String,
+    /** What a paused proxy is waiting for, e.g. "waiting for mobile data". */
+    pausedReason: String,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     diameter: Dp = 156.dp,
@@ -196,7 +198,7 @@ fun PowerButton(
                 PowerState.On -> "tap to disable"
                 PowerState.Off -> "tap to enable"
                 PowerState.Starting -> "establishing tunnel..."
-                PowerState.Paused -> "still listening · waiting for mobile data"
+                PowerState.Paused -> "still listening · $pausedReason"
                 PowerState.Error -> "tap to retry"
             },
             style = MaterialTheme.typography.bodyMedium,

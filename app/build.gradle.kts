@@ -67,6 +67,12 @@ android {
         compose = true
     }
 
+    testOptions {
+        // The proxy servers log through android.util.Log, which throws in plain
+        // JVM tests unless stubs are allowed to return defaults.
+        unitTests.isReturnDefaultValues = true
+    }
+
     packaging {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
@@ -89,5 +95,6 @@ dependencies {
     implementation(libs.kotlinx.coroutines.android)
 
     debugImplementation(libs.androidx.ui.tooling)
-    testImplementation("junit:junit:4.13.2")
+
+    testImplementation(libs.junit)
 }

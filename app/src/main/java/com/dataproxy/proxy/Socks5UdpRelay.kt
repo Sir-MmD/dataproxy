@@ -31,7 +31,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  * when the proxy stops, or when either loop ends for any reason.
  */
 class Socks5UdpRelay(
-    private val cellular: ProxyNetworkProvider,
+    private val network: ProxyNetworkProvider,
     private val listenAddress: InetAddress,
     private val clientAddress: InetAddress,
     private val scope: CoroutineScope,
@@ -50,7 +50,7 @@ class Socks5UdpRelay(
     // client retrying ASSOCIATE once a second leaks one per attempt until the
     // process hits RLIMIT_NOFILE.
     private val remoteSocket: DatagramSocket = try {
-        cellular.createBoundDatagramSocket().apply { soTimeout = POLL_MS }
+        network.createBoundDatagramSocket().apply { soTimeout = POLL_MS }
     } catch (t: Throwable) {
         runCatching { clientSocket.close() }
         throw t
@@ -127,8 +127,8 @@ class Socks5UdpRelay(
         // Same cellular-only resolver as the TCP path, and the same family
         // filter: an address this link cannot reach is not a usable answer.
         val addr = runCatching {
-            val all = cellular.resolveAll(name)
-            if (cellular.hasIpv6()) all.firstOrNull()
+            val all = network.resolveAll(name)
+            if (network.hasIpv6()) all.firstOrNull()
             else all.firstOrNull { it !is java.net.Inet6Address }
         }.getOrNull()
         if (dnsCache.size >= MAX_DNS_ENTRIES) dnsCache.clear()

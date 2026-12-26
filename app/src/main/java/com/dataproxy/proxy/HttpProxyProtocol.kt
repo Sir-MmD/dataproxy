@@ -1,162 +1,207 @@
 package com.dataproxy.proxy
 
-import java.net.URI
-import java.util.Base64
 import java.security.MessageDigest
+import java.util.Base64
 
-/** Pure JVM HTTP/1.x proxy handshake parser and request normalizer. */
+/** HTTP/1.x proxy request parsing and rewriting. No I/O and no Android types. */
 internal object HttpProxyProtocol {
     const val MAX_HEADER_BYTES = 24 * 1024
-    const val MAX_REQUEST_LINE_BYTES = 4096
+    const val MAX_REQUEST_LINE_BYTES = 8 * 1024
+
+    private const val DEFAULT_HTTP_PORT = 80
+    private const val HTTP_SCHEME = "http://"
+
+    private val TOKEN = Regex("[!#$%&'*+.^_`~0-9A-Za-z|-]+")
+    private val DIGITS = Regex("[0-9]+")
+
+    // 15 digits is as large as a positive Long can get without overflow checks.
+    private val CHUNK_SIZE = Regex("[0-9A-Fa-f]{1,15}")
+
+    // Underscores are not legal in hostnames but plenty of real ones use them.
+    private val HOSTNAME = Regex("[0-9A-Za-z._-]+")
+    private val IPV6_LITERAL = Regex("[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*")
+
+    /** Framing headers are always forwarded, even if `Connection` names them. */
+    private val FRAMING = setOf("content-length", "transfer-encoding")
+
+    /**
+     * Headers that describe the client-to-proxy hop. `Upgrade` is dropped rather
+     * than refused: ignoring it is what the spec asks of a proxy that does not
+     * support it, and clients that offer h2c on every plain request carry on in
+     * HTTP/1.1.
+     */
+    private val HOP_BY_HOP = setOf(
+        "host", "connection", "proxy-connection", "proxy-authorization",
+        "proxy-authenticate", "keep-alive", "te", "trailer", "upgrade",
+        "http2-settings", "expect",
+    )
 
     data class Target(val host: String, val port: Int) {
-        fun label(): String = (if (host.contains(':')) "[" + host + "]" else host) + ":" + port
+        private val bracketed: String get() = if (':' in host) "[$host]" else host
+
+        fun label(): String = "$bracketed:$port"
+        fun hostHeader(): String = if (port == DEFAULT_HTTP_PORT) bracketed else label()
     }
 
     data class Request(
         val method: String,
         val version: String,
         val target: Target,
+        /** Origin-form path and query, null for CONNECT. */
         val path: String?,
         val headers: List<Pair<String, String>>,
         val contentLength: Long?,
         val chunked: Boolean,
         val expectContinue: Boolean,
     ) {
-        val isConnect: Boolean get() = method.equals("CONNECT", ignoreCase = true)
+        val isConnect: Boolean get() = path == null
     }
 
     class BadRequest(val status: Int, val reason: String) : Exception(reason)
 
+    private fun badRequest(): Nothing = throw BadRequest(400, "Bad Request")
+
+    /** [raw] is the whole head including the blank line, decoded as ISO-8859-1. */
     fun parse(raw: String): Request {
-        if (raw.toByteArray(Charsets.ISO_8859_1).size > MAX_HEADER_BYTES)
-            throw BadRequest(431, "Request Header Fields Too Large")
-        if (!raw.endsWith("\r\n\r\n")) throw BadRequest(400, "Bad Request")
+        if (raw.length > MAX_HEADER_BYTES) throw BadRequest(431, "Request Header Fields Too Large")
+        if (!raw.endsWith("\r\n\r\n")) badRequest()
         val lines = raw.dropLast(4).split("\r\n")
-        if (lines.isEmpty() || lines[0].length > MAX_REQUEST_LINE_BYTES)
-            throw BadRequest(400, "Bad Request")
-        val first = lines[0].split(' ')
-        if (first.size != 3 || !first[0].matches(Regex("[!#$%&'*+.^_~0-9A-Za-z|-]+")) ||
-            (first[2] != "HTTP/1.0" && first[2] != "HTTP/1.1"))
-            throw BadRequest(400, "Bad Request")
-        val headers = lines.drop(1).map { line ->
-            if (line.isEmpty() || line[0].isWhitespace()) throw BadRequest(400, "Bad Request")
-            val i = line.indexOf(':')
-            if (i <= 0 || !line.substring(0, i).matches(Regex("[!#$%&'*+.^_~0-9A-Za-z|-]+")))
-                throw BadRequest(400, "Bad Request")
-            val value = line.substring(i + 1).trim()
-            if (value.any { it.code < 32 && it != '\t' || it.code == 127 })
-                throw BadRequest(400, "Bad Request")
-            line.substring(0, i) to value
+        if (lines[0].length > MAX_REQUEST_LINE_BYTES) throw BadRequest(414, "URI Too Long")
+
+        val requestLine = lines[0].split(' ')
+        if (requestLine.size != 3) badRequest()
+        val (method, rawTarget, version) = requestLine
+        if (!method.matches(TOKEN)) badRequest()
+        if (version != "HTTP/1.0" && version != "HTTP/1.1") badRequest()
+
+        val headers = lines.drop(1).map(::parseHeader)
+        fun values(name: String) =
+            headers.filter { it.first.equals(name, ignoreCase = true) }.map { it.second }
+
+        // Anything ambiguous about where the body ends is refused, not guessed:
+        // disagreeing with the origin about it is request smuggling.
+        val lengths = values("Content-Length").distinct()
+        if (lengths.size > 1) badRequest()
+        val contentLength = lengths.firstOrNull()?.let {
+            it.takeIf(DIGITS::matches)?.toLongOrNull() ?: badRequest()
         }
-        fun header(name: String) = headers.filter { it.first.equals(name, ignoreCase = true) }.map { it.second }
-        val contentLengths = header("Content-Length")
-        val contentLength = if (contentLengths.isEmpty()) null else {
-            if (contentLengths.distinct().size != 1 || !contentLengths[0].matches(Regex("[0-9]+")))
-                throw BadRequest(400, "Bad Request")
-            contentLengths[0].toLongOrNull() ?: throw BadRequest(400, "Bad Request")
-        }
-        val encodings = header("Transfer-Encoding")
+        val encodings = values("Transfer-Encoding")
         val chunked = encodings.isNotEmpty()
         if (chunked && (contentLength != null || encodings.size != 1 ||
-                !encodings[0].equals("chunked", ignoreCase = true)))
-            throw BadRequest(400, "Bad Request")
-        if (header("Upgrade").isNotEmpty()) throw BadRequest(501, "Not Implemented")
+                !encodings[0].equals("chunked", ignoreCase = true))
+        ) badRequest()
 
-        val method = first[0]
-        val isConnect = method.equals("CONNECT", ignoreCase = true)
-        if (isConnect && (contentLength != null || chunked))
-            throw BadRequest(400, "Bad Request")
         val target: Target
         val path: String?
-        if (isConnect) {
-            target = parseAuthority(first[1], requiredPort = true)
+        if (method.equals("CONNECT", ignoreCase = true)) {
+            if (contentLength != null || chunked) badRequest()
+            target = parseAuthority(rawTarget)
             path = null
         } else {
-            val uri = try { URI(first[1]) } catch (_: Exception) {
-                throw BadRequest(400, "Bad Request")
-            }
-            if (!uri.scheme.equals("http", ignoreCase = true))
-                throw BadRequest(400, "Bad Request")
-            if (uri.rawUserInfo != null || uri.rawFragment != null || uri.host == null)
-                throw BadRequest(400, "Bad Request")
-            val p = if (uri.port == -1) 80 else uri.port
-            if (p !in 1..65535) throw BadRequest(400, "Bad Request")
-            target = Target(uri.host.removeSurrounding("[", "]"), p)
-            path = (uri.rawPath?.takeIf { it.isNotEmpty() } ?: "/") +
-                (uri.rawQuery?.let { "?" + it } ?: "")
+            val (t, p) = parseAbsoluteForm(rawTarget)
+            target = t
+            path = p
         }
-        return Request(method, first[2], target, path, headers, contentLength, chunked,
-            header("Expect").any { it.equals("100-continue", ignoreCase = true) })
+        return Request(
+            method, version, target, path, headers, contentLength, chunked,
+            // HTTP/1.0 has no interim responses, so such a client is not waiting.
+            expectContinue = version == "HTTP/1.1" &&
+                values("Expect").any { it.equals("100-continue", ignoreCase = true) },
+        )
     }
 
-    fun parseAuthority(authority: String, requiredPort: Boolean): Target {
-        if (authority.isBlank() || authority.any { it <= ' ' || it == '@' || it == '%' || it == '/' || it == '?' || it == '#' })
-            throw BadRequest(400, "Bad Request")
-        val colon = authority.lastIndexOf(':')
-        if (colon <= 0 || colon == authority.lastIndex)
-            throw BadRequest(400, "Bad Request")
-        val rawHost = authority.substring(0, colon)
-        val host = if (rawHost.startsWith("[")) {
-            // CONNECT IPv6 literals must use [IPv6]:port (RFC 3986).
-            if (!rawHost.endsWith("]") || rawHost.length < 4 ||
-                rawHost.substring(1, rawHost.length - 1).contains('[') ||
-                !rawHost.contains(':'))
-                throw BadRequest(400, "Bad Request")
-            rawHost.substring(1, rawHost.length - 1)
+    private fun parseHeader(line: String): Pair<String, String> {
+        val colon = line.indexOf(':')
+        if (colon <= 0) badRequest()
+        // Also rejects folded continuation lines, since a space is not a token.
+        val name = line.substring(0, colon)
+        if (!name.matches(TOKEN)) badRequest()
+        val value = line.substring(colon + 1).trim()
+        if (value.any(::isForbiddenControl)) badRequest()
+        return name to value
+    }
+
+    private fun isForbiddenControl(c: Char) = (c.code < 0x20 && c != '\t') || c.code == 0x7F
+
+    /**
+     * Splits `http://host[:port][/path][?query]` by hand.
+     *
+     * Deliberately not java.net.URI: it enforces RFC 2396 strictly and rejects
+     * URLs that browsers send every day, such as `?family=Roboto|Lato`,
+     * `?q={x}` or `/a[1].jpg`. What the path contains is between the client and
+     * the origin. The proxy only has to find the authority and pass the rest on
+     * byte for byte.
+     */
+    private fun parseAbsoluteForm(raw: String): Pair<Target, String> {
+        if (!raw.startsWith(HTTP_SCHEME, ignoreCase = true)) badRequest()
+        val rest = raw.substring(HTTP_SCHEME.length)
+        val end = rest.indexOfAny(charArrayOf('/', '?', '#')).let { if (it < 0) rest.length else it }
+        val target = parseAuthority(rest.substring(0, end), defaultPort = DEFAULT_HTTP_PORT)
+        val tail = rest.substring(end)
+        if ('#' in tail || tail.any { isForbiddenControl(it) || it == '\t' }) badRequest()
+        return target to if (tail.startsWith('/')) tail else "/$tail"
+    }
+
+    /** `host:port` or `[v6]:port`. The port is optional only with a [defaultPort]. */
+    fun parseAuthority(authority: String, defaultPort: Int? = null): Target {
+        val host: String
+        val afterHost: String
+        if (authority.startsWith('[')) {
+            val close = authority.indexOf(']')
+            if (close < 0) badRequest()
+            host = authority.substring(1, close)
+            afterHost = authority.substring(close + 1)
+            if (!host.matches(IPV6_LITERAL)) badRequest()
         } else {
-            // A single colon separates host and port for DNS names and IPv4.
-            // Unbracketed IPv6 is ambiguous and must be rejected.
-            if (rawHost.any { it == ':' || it == '[' || it == ']' })
-                throw BadRequest(400, "Bad Request")
-            rawHost
+            // First colon, so an unbracketed IPv6 address leaves a non-numeric
+            // port behind and is refused rather than misread.
+            host = authority.substringBefore(':')
+            afterHost = authority.substring(host.length)
+            if (!host.matches(HOSTNAME)) badRequest()
         }
-        val port = authority.substring(colon + 1).toIntOrNull()
-            ?: throw BadRequest(400, "Bad Request")
-        if (port !in 1..65535 || host.isBlank() || host.contains('[') || host.contains(']'))
-            throw BadRequest(400, "Bad Request")
+        if (afterHost.isEmpty() || afterHost == ":") {
+            return Target(host, defaultPort ?: badRequest())
+        }
+        if (!afterHost.startsWith(':')) badRequest()
+        val port = afterHost.substring(1).takeIf(DIGITS::matches)?.toIntOrNull() ?: badRequest()
+        if (port !in 1..65535) badRequest()
         return Target(host, port)
     }
 
+    /** The size from a chunk header line, ignoring any chunk extension. */
+    fun parseChunkSize(line: String): Long =
+        line.substringBefore(';').trim().takeIf(CHUNK_SIZE::matches)?.toLong(16) ?: badRequest()
+
+    /** Fails closed when auth is on but the stored credentials are blank. */
     fun authenticated(headers: List<Pair<String, String>>, auth: AuthConfig): Boolean {
         if (!auth.enabled) return true
         if (auth.username.isEmpty() || auth.password.isEmpty()) return false
-        val values = headers.filter { it.first.equals("Proxy-Authorization", ignoreCase = true) }
-        if (values.size != 1) return false
-        val parts = values[0].second.split(' ', limit = 2)
+        val value = headers
+            .filter { it.first.equals("Proxy-Authorization", ignoreCase = true) }
+            .singleOrNull()?.second ?: return false
+        val parts = value.split(' ', limit = 2)
         if (parts.size != 2 || !parts[0].equals("Basic", ignoreCase = true)) return false
         val actual = runCatching { Base64.getDecoder().decode(parts[1].trim()) }.getOrNull()
             ?: return false
-        val expected = (auth.username + ":" + auth.password).toByteArray(Charsets.UTF_8)
+        val expected = "${auth.username}:${auth.password}".toByteArray(Charsets.UTF_8)
         return MessageDigest.isEqual(actual, expected)
     }
 
+    /** The head to send to the origin, in origin-form, asking it to close after. */
     fun forwardHeader(request: Request): ByteArray {
-        require(!request.isConnect)
-        val connectionTokens = request.headers
+        val path = requireNotNull(request.path) { "CONNECT is tunnelled, not forwarded" }
+        val namedByConnection = request.headers
             .filter { it.first.equals("Connection", ignoreCase = true) }
             .flatMap { it.second.split(',') }
-            .map { it.trim().lowercase() }.toSet()
-        val exclude = connectionTokens + setOf(
-            "host", "connection", "proxy-connection", "proxy-authorization",
-            "proxy-authenticate", "keep-alive", "te", "trailer", "upgrade", "expect"
-        )
-        val out = StringBuilder()
-            .append(request.method).append(' ').append(request.path)
-            .append(' ').append(request.version).append("\r\n")
-            .append("Host: ").append(
-                if (request.target.host.contains(':')) "[" + request.target.host + "]"
-                else request.target.host
-            )
-        if (request.target.port != 80) out.append(':').append(request.target.port)
-        out.append("\r\n")
-        for ((key, value) in request.headers) {
-            if (key.lowercase() in setOf("content-length", "transfer-encoding") ||
-                key.lowercase() !in exclude) {
-                out.append(key).append(": ").append(value).append("\r\n")
+            .map { it.trim().lowercase() }
+        val dropped = HOP_BY_HOP + namedByConnection - FRAMING
+        return buildString {
+            append("${request.method} $path ${request.version}\r\n")
+            append("Host: ${request.target.hostHeader()}\r\n")
+            for ((name, value) in request.headers) {
+                if (name.lowercase() !in dropped) append("$name: $value\r\n")
             }
-        }
-        out.append("Connection: close\r\n\r\n")
-        return out.toString().toByteArray(Charsets.ISO_8859_1)
+            append("Connection: close\r\n\r\n")
+        }.toByteArray(Charsets.ISO_8859_1)
     }
 }

@@ -11,16 +11,18 @@ import android.os.Binder
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.dataproxy.MainActivity
 import com.dataproxy.R
 import com.dataproxy.network.CellularNetworkProvider
-import com.dataproxy.network.ProxyNetworkProvider
-import com.dataproxy.network.AndroidProxyNetworkProvider
 import com.dataproxy.network.NetworkMode
-import com.dataproxy.proxy.HttpProxyServer
+import com.dataproxy.network.PlatformNetworkProvider
+import com.dataproxy.network.ProxyNetworkProvider
 import com.dataproxy.proxy.AuthConfig
+import com.dataproxy.proxy.ConnectionLimiter
 import com.dataproxy.proxy.ConnectionRegistry
+import com.dataproxy.proxy.HttpProxyServer
 import com.dataproxy.proxy.Socks5Server
 import com.dataproxy.proxy.SpeedSampler
 import com.dataproxy.util.ByteFormatter
@@ -34,14 +36,15 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import java.io.IOException
 
 /**
- * Long-lived host for the SOCKS5 listener.
+ * Long-lived host for the SOCKS5 listener and the optional HTTP one.
  *
  * Foreground because:
  * 1. We need to keep TCP accept loops + worker threads alive when the UI
  *    goes away.
- * 2. We hold a cellular [android.net.Network] reference, that gets revoked
+ * 2. We hold an outbound [android.net.Network] reference, that gets revoked
  *    if the process drops out of the foreground importance bucket.
  *
  * UI binds with [LocalBinder] for state and start/stop control; everything
@@ -67,17 +70,23 @@ class ProxyService : Service() {
      */
     private val cycleId = java.util.concurrent.atomic.AtomicLong(0L)
 
+    // Lazy singletons, one per network mode, reused by every start/stop cycle.
+    // Never rebuilt per cycle: see PlatformNetworkProvider for the race.
     private val cellular by lazy { CellularNetworkProvider(applicationContext) }
+    private val wifi by lazy { PlatformNetworkProvider(applicationContext, NetworkMode.WIFI) }
+    private val auto by lazy { PlatformNetworkProvider(applicationContext, NetworkMode.AUTO) }
     private val registry = ConnectionRegistry()
     private val sampler = SpeedSampler()
 
     private var server: Socks5Server? = null
     private var httpServer: HttpProxyServer? = null
-    private var network: ProxyNetworkProvider? = null
-    private var selectedMode: NetworkMode = NetworkMode.CELLULAR
+    /** The provider the current cycle started, for [fullCleanup] to stop. */
+    private var outbound: ProxyNetworkProvider? = null
+    /** Fixed for the length of a cycle, the setting is locked while running. */
+    @Volatile private var mode: NetworkMode = NetworkMode.CELLULAR
     private var startJob: Job? = null
     private var publishJob: Job? = null
-    private var cellularWatchJob: Job? = null
+    private var networkWatchJob: Job? = null
     private var wakeLock: PowerManager.WakeLock? = null
 
     private val _state = MutableStateFlow<State>(State.Stopped)
@@ -86,13 +95,13 @@ class ProxyService : Service() {
     val totals: StateFlow<ConnectionRegistry.Totals> = registry.totals
     val rates: StateFlow<SpeedSampler.Rates> = sampler.rates
     // Computed: defers cellular's by-lazy init until first read (post-onCreate).
-    val cellularState: StateFlow<CellularNetworkProvider.State> get() = cellular.state
+    val cellularState: StateFlow<ProxyNetworkProvider.State> get() = cellular.state
 
     sealed interface State {
         data object Stopped : State
         data class Starting(val bindAddress: String, val port: Int) : State
         data class Running(val bindAddress: String, val port: Int) : State
-        /** Listener still bound; cellular link is gone, so outbound connects fail. */
+        /** Listeners still bound; the outbound network is gone, so connects fail. */
         data class Paused(val bindAddress: String, val port: Int, val reason: String) : State
         data class Error(val message: String, val kind: ErrorKind = ErrorKind.Generic) : State
 
@@ -136,106 +145,151 @@ class ProxyService : Service() {
     // ----------------------------------------------------------------- control
 
     fun startProxy(bindAddress: String, port: Int) {
-        if (_state.value is State.Running || _state.value is State.Starting ||
-            _state.value is State.Paused) return
+        when (_state.value) {
+            is State.Running, is State.Starting, is State.Paused -> return
+            is State.Stopped, is State.Error -> Unit
+        }
 
+        // Clear-state + kill: wipe everything from any previous cycle before
+        // we touch the network again. Idempotent on a clean slate.
         fullCleanup()
         val myCycle = cycleId.get()
+
         val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-        val mode = NetworkMode.fromKey(prefs.getString(PREF_NETWORK_MODE, null))
+        val cycleMode = NetworkMode.fromKey(prefs.getString(PREF_NETWORK_MODE, null))
         val httpEnabled = prefs.getBoolean(PREF_HTTP_ENABLED, false)
         val httpPort = prefs.getInt(PREF_HTTP_PORT, DEFAULT_HTTP_PORT)
+        mode = cycleMode
 
-        if (port !in 1..65535 || (httpEnabled && (httpPort !in 1..65535 || httpPort == port))) {
-            _state.value = State.Error("Invalid or duplicate proxy ports", State.ErrorKind.BindFailed)
+        _state.value = State.Starting(bindAddress, port)
+        // Ahead of every early exit below. BootReceiver gets here through
+        // startForegroundService(), and returning without this call crashes the
+        // app with ForegroundServiceDidNotStartInTimeException.
+        startForegroundNow(bindAddress, port)
+
+        if (httpEnabled && httpPort == port) {
+            failStart("SOCKS5 and HTTP can't share port $port", State.ErrorKind.BindFailed)
             return
         }
 
-        selectedMode = mode
-        _state.value = State.Starting(bindAddress, port)
-        startForegroundNow(bindAddress, port)
-        val selected = AndroidProxyNetworkProvider(applicationContext, mode, cellular)
-        network = selected
+        val network: ProxyNetworkProvider = when (cycleMode) {
+            NetworkMode.CELLULAR -> cellular
+            NetworkMode.WIFI -> wifi
+            NetworkMode.AUTO -> auto
+        }
+        outbound = network
         try {
-            selected.start()
-        } catch (e: Exception) {
-            _state.value = State.Error("Cannot request outbound network: " +
-                e.javaClass.simpleName)
-            fullCleanup()
-            stopForeground(STOP_FOREGROUND_REMOVE)
+            network.start()
+        } catch (e: RuntimeException) {
+            // Too many outstanding requests, or a vendor permission quirk.
+            Log.e(TAG, "network request failed", e)
+            failStart("Android refused the network request")
             return
         }
         startJob = scope.launch {
-            val net = selected.awaitAvailable(15_000L)
+            val net = network.awaitAvailable(15_000L)
             if (cycleId.get() != myCycle || _state.value !is State.Starting) return@launch
             if (net == null) {
-                _state.value = State.Error(
-                    message = when (mode) {
-                        NetworkMode.CELLULAR -> "Mobile data is unavailable. Turn it on to start the proxy."
-                        NetworkMode.WIFI -> "Wi-Fi network is unavailable."
-                        NetworkMode.AUTO -> "Android default network is unavailable."
-                    },
-                    kind = if (mode == NetworkMode.CELLULAR) State.ErrorKind.MobileDataUnavailable
-                    else State.ErrorKind.Generic,
-                )
-                fullCleanup()
-                stopForeground(STOP_FOREGROUND_REMOVE)
+                when (cycleMode) {
+                    NetworkMode.CELLULAR -> failStart(
+                        "Mobile data is unavailable. Turn it on to start the proxy.",
+                        State.ErrorKind.MobileDataUnavailable,
+                    )
+                    NetworkMode.WIFI -> failStart("Wi-Fi is not connected")
+                    NetworkMode.AUTO -> failStart("No network connection")
+                }
                 return@launch
             }
-            val fatal: (Throwable) -> Unit = { e ->
+            // New per cycle and shared by both listeners, see ConnectionLimiter.
+            val limiter = ConnectionLimiter(::currentMaxConnections)
+            val onFatal: (Throwable) -> Unit = { e ->
                 if (cycleId.get() == myCycle) {
-                    _state.value = State.Error(
-                        message = e.message ?: "Listener failed",
-                        kind = if (_state.value is State.Starting) State.ErrorKind.BindFailed
+                    // The listener can die after a successful bind (the accept
+                    // loop giving up), so only report BindFailed when the bind
+                    // is actually what failed, otherwise the UI blames the
+                    // listen address for something unrelated.
+                    //
+                    // Keyed on Starting, not Running: a bind failure is only
+                    // observable while starting. Testing for Running would
+                    // send the Paused case (network dropped, listener still
+                    // bound, accept loop then dies) down the BindFailed branch
+                    // and blame an address that bound successfully long ago.
+                    failStart(
+                        e.message ?: "Listener failed",
+                        if (_state.value is State.Starting) State.ErrorKind.BindFailed
                         else State.ErrorKind.Generic,
                     )
-                    fullCleanup()
-                    stopForeground(STOP_FOREGROUND_REMOVE)
                 }
             }
             val srv = Socks5Server(
                 bindAddress = bindAddress,
                 port = port,
-                cellular = selected,
+                network = network,
                 registry = registry,
-                onFatal = fatal,
+                onFatal = onFatal,
                 authProvider = ::currentAuthConfig,
-                maxConnectionsProvider = ::currentMaxConnections,
+                limiter = limiter,
             )
             server = srv
             srv.start()
-            if (cycleId.get() != myCycle || !srv.running) {
+            // Everything from the staleness check above to here is
+            // non-suspending, so cancelling startJob cannot stop it. A Stop
+            // landing in that window ran fullCleanup() while srv.running was
+            // still false, so server?.stop() early-returned and then nulled
+            // the field, leaving a bound, accepting listener on the port with
+            // nothing holding a reference to it. Only a force-stop cleared it,
+            // and tapping Stop during the 15s network wait is the ordinary
+            // way to hit it. Re-check the cycle now that the outcome is known.
+            if (cycleId.get() != myCycle) {
+                // Deliberately does NOT null `server`: this coroutine is the
+                // stale one, so a write here could land after a successor has
+                // already stored its own instance and would orphan it,
+                // exactly the bug being fixed. The next fullCleanup() stops
+                // this (a no-op once stopped) and clears the field safely.
                 srv.stop()
                 return@launch
             }
+            // Bind failed: onFatal has already reported it and cleaned up.
+            if (!srv.running) return@launch
+
             if (httpEnabled) {
                 val http = HttpProxyServer(
                     bindAddress = bindAddress,
                     port = httpPort,
-                    network = selected,
+                    network = network,
                     registry = registry,
-                    onFatal = fatal,
+                    // Names the port, or the message would be read as being
+                    // about the SOCKS5 address shown on Home.
+                    onFatal = { e -> onFatal(IOException("HTTP port $httpPort: ${e.message}", e)) },
                     authProvider = ::currentAuthConfig,
-                    maxConnectionsProvider = ::currentMaxConnections,
+                    limiter = limiter,
                 )
                 httpServer = http
                 http.start()
-                if (cycleId.get() != myCycle || !http.running) {
+                // Same stale-cycle window as above, and the same rule: stop the
+                // local instances, never the fields, which may by now belong to
+                // a successor.
+                if (cycleId.get() != myCycle) {
                     http.stop()
+                    srv.stop()
                     return@launch
                 }
+                if (!http.running) return@launch
             }
-            if (cycleId.get() != myCycle) {
-                srv.stop()
-                httpServer?.stop()
-                return@launch
-            }
+
             _state.value = State.Running(bindAddress, port)
             acquireWakeLock()
             startSampling()
-            startNetworkWatch(bindAddress, port, selected, mode)
+            startNetworkWatch(network, bindAddress, port)
             updateNotification(bindAddress, port, totals.value, rates.value)
         }
+    }
+
+    /** Report an error and tear the cycle down, leaving the service startable. */
+    private fun failStart(message: String, kind: State.ErrorKind = State.ErrorKind.Generic) {
+        _state.value = State.Error(message, kind)
+        fullCleanup()
+        stopForeground(STOP_FOREGROUND_REMOVE)
     }
 
     fun stopProxy() {
@@ -245,52 +299,51 @@ class ProxyService : Service() {
     }
 
     /**
-     * Cancel every coroutine, close the server, unregister the cellular
-     * callback, drop the process network binding, and reset counters. Called
-     * on both start (to wipe leftover state) and stop. Idempotent.
+     * Cancel every coroutine, close both servers, unregister the network
+     * callback, and reset counters. Called on both start (to wipe leftover
+     * state) and stop. Idempotent.
      */
     private fun fullCleanup() {
         cycleId.incrementAndGet()
         startJob?.cancel(); startJob = null
         publishJob?.cancel(); publishJob = null
-        cellularWatchJob?.cancel(); cellularWatchJob = null
+        networkWatchJob?.cancel(); networkWatchJob = null
         httpServer?.stop(); httpServer = null
         server?.stop(); server = null
-        network?.stop(); network = null
-        cellular.stop()
+        outbound?.stop(); outbound = null
         registry.reset()
         sampler.reset()
         releaseWakeLock()
     }
 
     /**
-     * Listen for cellular drops while the proxy is up.
-     * Drop → Paused (listener stays, new connects fail until data is back).
+     * Listen for the outbound network dropping while the proxy is up.
+     * Drop → Paused (listeners stay, new connects fail until it is back).
      * Recovery → back to Running.
      */
-    private fun startNetworkWatch(
-        addr: String, port: Int, selected: ProxyNetworkProvider, mode: NetworkMode,
-    ) {
-        cellularWatchJob?.cancel()
-        cellularWatchJob = scope.launch {
-            selected.state.collect { cs ->
+    private fun startNetworkWatch(network: ProxyNetworkProvider, addr: String, port: Int) {
+        networkWatchJob?.cancel()
+        networkWatchJob = scope.launch {
+            network.state.collect { ns ->
                 val cur = _state.value
-                when (cs) {
+                when (ns) {
                     is ProxyNetworkProvider.State.Available -> {
                         if (cur is State.Paused) {
                             _state.value = State.Running(addr, port)
                             updateNotification(addr, port, totals.value, rates.value)
                         }
                     }
-                    ProxyNetworkProvider.State.Lost,
-                    ProxyNetworkProvider.State.Unavailable -> {
+                    is ProxyNetworkProvider.State.Lost,
+                    is ProxyNetworkProvider.State.Unavailable -> {
                         if (cur is State.Running) {
-                            val reason = when (mode) {
-                                NetworkMode.CELLULAR -> "Waiting for mobile data"
-                                NetworkMode.WIFI -> "Waiting for Wi-Fi"
-                                NetworkMode.AUTO -> "Waiting for Android default network"
-                            }
-                            _state.value = State.Paused(addr, port, reason)
+                            _state.value = State.Paused(
+                                addr, port,
+                                when (mode) {
+                                    NetworkMode.CELLULAR -> "Waiting for mobile data"
+                                    NetworkMode.WIFI -> "Waiting for Wi-Fi"
+                                    NetworkMode.AUTO -> "Waiting for a network"
+                                },
+                            )
                             updateNotification(addr, port, totals.value, rates.value)
                         }
                     }
@@ -362,18 +415,20 @@ class ProxyService : Service() {
             Intent(this, ProxyService::class.java).setAction(ACTION_STOP),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
-        val isPaused = _state.value is State.Paused
-        val title = if (isPaused) "DataProxy · paused" else "DataProxy · $addr:$port"
+        val paused = _state.value as? State.Paused
+        val title = if (paused != null) "DataProxy · paused" else "DataProxy · $addr:$port"
         val rateUnit = RateUnit.fromKey(
             getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getString(PREF_RATE_UNIT, null)
         )
-        val networkName = when (selectedMode) {
-            NetworkMode.CELLULAR -> "SIM/eSIM"
-            NetworkMode.WIFI -> "Wi-Fi"
-            NetworkMode.AUTO -> "Auto"
+        // Cellular is what the app is for and goes unlabelled. Anything else
+        // is called out, traffic is not leaving where people expect it to.
+        val via = when (mode) {
+            NetworkMode.CELLULAR -> ""
+            NetworkMode.WIFI -> "Wi-Fi  ·  "
+            NetworkMode.AUTO -> "Auto  ·  "
         }
-        val sub = if (isPaused) (_state.value as? State.Paused)?.reason ?: "Network unavailable"
-        else "$networkName · ${totals.active} conn · ↑${rateText(rates.upBps, rateUnit)} ↓${rateText(rates.downBps, rateUnit)}"
+        val sub = paused?.reason
+            ?: "$via${totals.active} conn  ·  ↑${rateText(rates.upBps, rateUnit)}  ↓${rateText(rates.downBps, rateUnit)}"
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_proxy)
             .setContentTitle(title)
@@ -414,8 +469,8 @@ class ProxyService : Service() {
 
     /**
      * Read auth settings live from the same shared prefs the UI writes to.
-     * Each new SOCKS5 connection re-reads, so toggling auth on the Auth
-     * screen takes effect without restarting the proxy.
+     * Each new connection, SOCKS5 or HTTP, re-reads, so toggling auth on the
+     * Auth screen takes effect without restarting the proxy.
      */
     private fun currentAuthConfig(): AuthConfig {
         val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
@@ -428,8 +483,8 @@ class ProxyService : Service() {
 
     /**
      * Read the connection cap live, same reasoning as [currentAuthConfig]:
-     * [Socks5Server] calls this on every accept(), so raising or lowering it
-     * on the Listen screen takes effect immediately, no restart.
+     * [ConnectionLimiter] calls this on every accept(), so raising or lowering
+     * it from the Active tile takes effect immediately, no restart.
      */
     private fun currentMaxConnections(): Int =
         getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
@@ -455,7 +510,9 @@ class ProxyService : Service() {
         const val EXTRA_BIND_ADDRESS = "extra.bindAddress"
         const val EXTRA_PORT = "extra.port"
         const val DEFAULT_PORT = 1080
+        const val DEFAULT_HTTP_PORT = 8080
 
+        private const val TAG = "ProxyService"
         private const val CHANNEL_ID = "dataproxy.status"
         private const val NOTIF_ID = 1001
 
@@ -471,10 +528,11 @@ class ProxyService : Service() {
         // BootReceiver so an auto-start uses the same endpoint as the UI.
         const val PREF_BIND_ADDRESS = "bind_address"
         const val PREF_PORT = "port"
-        const val PREF_HTTP_PORT = "http_port"
+        // Written by MainViewModel; read by startProxy itself, so a boot start
+        // picks them up without BootReceiver having to pass them along.
         const val PREF_HTTP_ENABLED = "http_enabled"
+        const val PREF_HTTP_PORT = "http_port"
         const val PREF_NETWORK_MODE = "network_mode"
-        const val DEFAULT_HTTP_PORT = 8080
         // Written by MainViewModel; read here fresh on every notification
         // rebuild so a toggle made while the proxy is running takes effect
         // on the next update without a restart.

@@ -25,7 +25,7 @@ import java.net.Socket
  */
 class Socks5Connection(
     private val clientSocket: Socket,
-    private val cellular: ProxyNetworkProvider,
+    private val network: ProxyNetworkProvider,
     private val registry: ConnectionRegistry,
     private val scope: CoroutineScope,
     private val authProvider: () -> AuthConfig = { AuthConfig.Disabled },
@@ -229,11 +229,11 @@ class Socks5Connection(
             is Target.Ipv4 -> listOf(target.addr)
             is Target.Ipv6 -> listOf(target.addr)
             is Target.Domain -> withContext(RelayDispatcher) {
-                cellular.resolveAll(target.host)
+                network.resolveAll(target.host)
             }
         }
         if (candidates.isEmpty()) {
-            Log.d(TAG, "dns resolve failed via cellular for $target")
+            Log.d(TAG, "dns resolve failed for $target")
             reply(output, REP_HOST_UNREACHABLE); return null
         }
 
@@ -242,10 +242,10 @@ class Socks5Connection(
         // client the destination is unreachable *from this network*, rather
         // than that the name could not be resolved, the latter is what makes
         // clients retry the lookup themselves, off-network.
-        val usable = if (cellular.hasIpv6()) candidates
+        val usable = if (network.hasIpv6()) candidates
         else candidates.filter { it !is java.net.Inet6Address }
         if (usable.isEmpty()) {
-            Log.d(TAG, "$target resolved to IPv6 only; cellular link is IPv4-only")
+            Log.d(TAG, "$target resolved to IPv6 only; outbound link is IPv4-only")
             reply(output, REP_NETWORK_UNREACHABLE); return null
         }
 
@@ -256,16 +256,16 @@ class Socks5Connection(
         for (addr in usable) {
             var pending: Socket? = null
             val remote = try {
-                cellular.createBoundSocket().also { pending = it }.apply {
+                network.createBoundSocket().also { pending = it }.apply {
                     tcpNoDelay = true
                     soTimeout = CONNECT_TIMEOUT_MS
                 }
             } catch (e: IllegalStateException) {
-                Log.w(TAG, "cellular unavailable: ${e.message}")
+                Log.w(TAG, "outbound network unavailable: ${e.message}")
                 runCatching { pending?.close() }
                 reply(output, REP_NETWORK_UNREACHABLE); return null
             } catch (e: Exception) {
-                Log.w(TAG, "cellular socket create failed: ${e.message}")
+                Log.w(TAG, "outbound socket create failed: ${e.message}")
                 runCatching { pending?.close() }
                 reply(output, REP_NETWORK_UNREACHABLE); return null
             }
@@ -316,7 +316,7 @@ class Socks5Connection(
 
         val relay = try {
             Socks5UdpRelay(
-                cellular = cellular,
+                network = network,
                 listenAddress = listenAddr,
                 clientAddress = peer,
                 scope = scope,
@@ -332,7 +332,7 @@ class Socks5Connection(
                 onClosed = { runCatching { clientSocket.close() } },
             )
         } catch (e: IllegalStateException) {
-            Log.w(TAG, "UDP relay: cellular unavailable")
+            Log.w(TAG, "UDP relay: outbound network unavailable")
             reply(output, REP_NETWORK_UNREACHABLE); return
         } catch (e: Exception) {
             Log.w(TAG, "UDP relay setup failed: ${e.message}")

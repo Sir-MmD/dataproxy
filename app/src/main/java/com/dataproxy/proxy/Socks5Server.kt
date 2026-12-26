@@ -15,7 +15,6 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Single-instance SOCKS5 listener. One [start] / [stop] cycle.
@@ -25,30 +24,22 @@ import java.util.concurrent.atomic.AtomicInteger
  * a [Socks5Connection] coroutine on the supervisor scope, so neither a single
  * failed conversation nor a transient accept() error kills the listener.
  *
- * Admission is capped at whatever [maxConnectionsProvider] returns (a value
- * of 0 or less means unlimited), and [stop] force-closes every conversation
- * still in flight. Relay threads block in reads that cancellation cannot
+ * Admission is capped by [limiter], which the HTTP listener shares, and [stop]
+ * force-closes every conversation still in flight. Relay threads block in reads that cancellation cannot
  * reach, so nothing short of closing their sockets stops traffic.
  */
 class Socks5Server(
     val bindAddress: String,
     val port: Int,
-    private val cellular: ProxyNetworkProvider,
+    private val network: ProxyNetworkProvider,
     val registry: ConnectionRegistry,
     private val onFatal: (Throwable) -> Unit,
     private val authProvider: () -> AuthConfig = { AuthConfig.Disabled },
-    // Read live rather than captured at construction, same reasoning as
-    // authProvider: a cap raised or lowered on the settings screen while the
-    // proxy is running takes effect on the very next accept() with no
-    // restart needed.
-    private val maxConnectionsProvider: () -> Int = { DEFAULT_MAX_CONNECTIONS },
+    private val limiter: ConnectionLimiter = ConnectionLimiter { DEFAULT_MAX_CONNECTIONS },
 ) {
     private var serverSocket: ServerSocket? = null
     private var acceptJob: Job? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-
-    /** Connections currently being handled; bounded by [maxConnectionsProvider]. */
-    private val live = AtomicInteger(0)
 
     /**
      * Every conversation currently in flight, so [stop] can force them closed.
@@ -73,6 +64,7 @@ class Socks5Server(
 
     fun start() {
         if (running) return
+
         val socket = try {
             ServerSocket().apply {
                 reuseAddress = true
@@ -130,21 +122,14 @@ class Socks5Server(
                     // pthread_create failed. Reject rather than block: blocking
                     // accept would just fill the 64-deep backlog and leave
                     // clients hanging with no SOCKS5 reply.
-                    //
-                    // cap <= 0 means unlimited, the user's own choice to trade
-                    // the OOM guard away for headroom above the default; skip
-                    // the check entirely rather than compare against a
-                    // sentinel that could theoretically collide with `live`.
-                    val cap = maxConnectionsProvider()
-                    if (cap > 0 && live.get() >= cap) {
-                        Log.w(TAG, "at capacity ($cap), rejecting ${client.remoteSocketAddress}")
+                    if (!limiter.tryAcquire()) {
+                        Log.w(TAG, "at capacity, rejecting ${client.remoteSocketAddress}")
                         runCatching { client.close() }
                         continue
                     }
-                    live.incrementAndGet()
                     val conn = Socks5Connection(
                         clientSocket = client,
-                        cellular = cellular,
+                        network = network,
                         registry = registry,
                         scope = scope,
                         authProvider = authProvider,
@@ -159,7 +144,7 @@ class Socks5Server(
                     // teardown entirely and keep relaying.
                     if (!running) {
                         liveConnections.remove(conn)
-                        live.decrementAndGet()
+                        limiter.release()
                         runCatching { conn.abort() }
                         break
                     }
@@ -170,7 +155,7 @@ class Socks5Server(
                     // released.
                     conn.handle().invokeOnCompletion {
                         liveConnections.remove(conn)
-                        live.decrementAndGet()
+                        limiter.release()
                     }
                 }
             } finally {
@@ -243,7 +228,7 @@ class Socks5Server(
 
         /**
          * Default ceiling on simultaneously-handled connections, used when
-         * nothing else configures [maxConnectionsProvider] (tests, previews).
+         * nothing else configures the [ConnectionLimiter] (tests, previews).
          *
          * Relay I/O runs on an unbounded cached thread pool, so this is what
          * bounds thread count: worst case ~2x this many relay threads for

@@ -52,8 +52,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.dataproxy.network.CellularNetworkProvider
+import com.dataproxy.network.ProxyNetworkProvider
 import com.dataproxy.network.CellularTechMonitor
+import com.dataproxy.network.NetworkMode
 import com.dataproxy.service.ProxyService
 import com.dataproxy.ui.components.PowerButton
 import com.dataproxy.ui.components.PowerState
@@ -94,6 +95,7 @@ fun HomeScreen(
     val cellularTech by viewModel.cellularTech.collectAsStateWithLifecycle()
     val bindAddress by viewModel.bindAddress.collectAsStateWithLifecycle()
     val port by viewModel.port.collectAsStateWithLifecycle()
+    val networkMode by viewModel.networkMode.collectAsStateWithLifecycle()
     val authEnabled by viewModel.authEnabled.collectAsStateWithLifecycle()
     val devices by viewModel.devices.collectAsStateWithLifecycle()
     val activeDeviceCount = devices.count { it.activeConnections > 0 }
@@ -122,6 +124,8 @@ fun HomeScreen(
         Header(
             cellular = cellular,
             tech = cellularTech,
+            networkMode = networkMode,
+            powerState = powerState,
             themeMode = themeMode,
             onCycleTheme = onCycleTheme,
             onNetworkClick = onHeaderClick,
@@ -135,6 +139,8 @@ fun HomeScreen(
             PowerButton(
                 state = powerState,
                 statusLabel = statusLabel,
+                pausedReason = (serviceState as? ProxyService.State.Paused)?.reason
+                    ?.replaceFirstChar { it.lowercase() }.orEmpty(),
                 onClick = onToggle,
             )
         }
@@ -200,14 +206,18 @@ fun HomeScreen(
 
 @Composable
 private fun Header(
-    cellular: CellularNetworkProvider.State,
+    cellular: ProxyNetworkProvider.State,
     tech: CellularTechMonitor.TechState,
+    networkMode: NetworkMode,
+    powerState: PowerState,
     themeMode: ThemeMode,
     onCycleTheme: () -> Unit,
     onNetworkClick: () -> Unit,
     onOpenAntiKill: () -> Unit,
 ) {
-    val isOff = tech is CellularTechMonitor.TechState.DataOff
+    // Mobile data being off only matters when traffic is meant to use it.
+    val pinned = networkMode == NetworkMode.CELLULAR
+    val isOff = pinned && tech is CellularTechMonitor.TechState.DataOff
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
@@ -245,34 +255,47 @@ private fun Header(
             // Subtitle becomes the off-banner when mobile data is off, so the
             // long phrase has space to breathe instead of fighting the corner.
             Text(
-                text = if (isOff) "Mobile data is OFF" else "Socks5 Over Cellular",
+                text = when {
+                    isOff -> "Mobile data is OFF"
+                    networkMode == NetworkMode.WIFI -> "Proxy Over Wi-Fi"
+                    networkMode == NetworkMode.AUTO -> "Proxy Over Default Network"
+                    else -> "Socks5 Over Cellular"
+                },
                 color = if (isOff) Danger else TextMuted,
                 style = MaterialTheme.typography.labelSmall,
             )
         }
-        // Header indicator is purely device-cellular state. Tech needs
+        // In cellular mode this is purely device-cellular state. The other modes
+        // show the mode instead: naming the carrier while traffic leaves over
+        // Wi-Fi would say the opposite of what is happening. Tech needs
         // READ_BASIC_PHONE_STATE (auto-granted normal perm, API 33+) or
         // READ_PHONE_STATE (runtime, pre-33). Tapping the indicator re-opens
         // the perms dialog so the user can grant it after the fact.
-        val dotColor = when (tech) {
+        val dotColor = if (!pinned) when (powerState) {
+            PowerState.On -> Accent
+            PowerState.Starting, PowerState.Paused -> Warning
+            else -> TextMuted
+        } else when (tech) {
             is CellularTechMonitor.TechState.Tech -> Accent
             is CellularTechMonitor.TechState.OperatorOnly -> Accent
             CellularTechMonitor.TechState.DataOff -> Danger
             CellularTechMonitor.TechState.Unknown -> when (cellular) {
-                is CellularNetworkProvider.State.Available -> Accent
-                CellularNetworkProvider.State.Requesting -> Warning
+                is ProxyNetworkProvider.State.Available -> Accent
+                ProxyNetworkProvider.State.Requesting -> Warning
                 else -> TextMuted
             }
         }
-        val label = when (tech) {
+        val label = if (!pinned) {
+            if (networkMode == NetworkMode.WIFI) "WI-FI" else "AUTO"
+        } else when (tech) {
             is CellularTechMonitor.TechState.Tech ->
                 if (tech.operator.isBlank()) tech.label
                 else "${tech.operator} · ${tech.label}"
             is CellularTechMonitor.TechState.OperatorOnly -> tech.operator
             CellularTechMonitor.TechState.DataOff -> "OFF"
             CellularTechMonitor.TechState.Unknown -> when (cellular) {
-                is CellularNetworkProvider.State.Available -> "MOBILE"
-                CellularNetworkProvider.State.Requesting -> "WAIT"
+                is ProxyNetworkProvider.State.Available -> "MOBILE"
+                ProxyNetworkProvider.State.Requesting -> "WAIT"
                 else -> "-"
             }
         }
@@ -464,7 +487,8 @@ private fun MaxConnectionsDialog(
         text = {
             Column {
                 Text(
-                    "Caps how many SOCKS5 connections the proxy admits at once. " +
+                    "Caps how many connections the proxy admits at once, SOCKS5 " +
+                        "and HTTP together. " +
                         "Leave blank or 0 for no cap. Applies to new connections " +
                         "immediately, no restart needed.",
                     color = TextSecondary,

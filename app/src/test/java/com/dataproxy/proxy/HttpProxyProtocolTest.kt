@@ -13,9 +13,9 @@ class HttpProxyProtocolTest {
         assertTrue(req.isConnect)
         assertEquals("example.org", req.target.host)
         assertEquals(443, req.target.port)
-        assertEquals("2001:db8::1", HttpProxyProtocol.parseAuthority("[2001:db8::1]:443", true).host)
-        assertEquals("127.0.0.1", HttpProxyProtocol.parseAuthority("127.0.0.1:80", true).host)
-        assertBad(400) { HttpProxyProtocol.parseAuthority("2001:db8::1:443", true) }
+        assertEquals("2001:db8::1", HttpProxyProtocol.parseAuthority("[2001:db8::1]:443").host)
+        assertEquals("127.0.0.1", HttpProxyProtocol.parseAuthority("127.0.0.1:80").host)
+        assertBad(400) { HttpProxyProtocol.parseAuthority("2001:db8::1:443") }
     }
 
     @Test fun normalizeAbsoluteRequest() {
@@ -67,6 +67,51 @@ class HttpProxyProtocolTest {
         assertTrue(req.chunked)
         assertNull(req.contentLength)
         assertTrue(String(HttpProxyProtocol.forwardHeader(req)).contains("Transfer-Encoding: chunked"))
+    }
+
+    @Test fun acceptsUrlsBrowsersActuallySend() {
+        for (tail in listOf("/css?family=Roboto|Lato", "/a?q={x}", "/a?ids[]=1", "/a[1].jpg", "/a%zz", "/a^b`c")) {
+            assertEquals(tail, parse("GET http://example.org$tail HTTP/1.1").path)
+        }
+        assertEquals("/?q=1", parse("GET http://example.org?q=1 HTTP/1.1").path)
+        assertEquals("/", parse("GET http://example.org HTTP/1.1").path)
+        val req = parse("GET http://my_host:/x HTTP/1.1")
+        assertEquals(HttpProxyProtocol.Target("my_host", 80), req.target)
+    }
+
+    @Test fun rejectsAuthoritiesThatCouldMislead() {
+        for (url in listOf("http://good.org@evil.org/", "http://good.org\\@evil.org/", "http:///x",
+            "http://a:+80/", "http://a:0/", "http://[::1/", "http://[evil.org]/", "http://a\tb/", "/x")) {
+            assertBad(400) { parse("GET $url HTTP/1.1") }
+        }
+    }
+
+    @Test fun stripsUpgradeInsteadOfRefusing() {
+        val req = parse("GET http://example.org/ HTTP/1.1",
+            "Connection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\n")
+        val forwarded = String(HttpProxyProtocol.forwardHeader(req), Charsets.ISO_8859_1)
+        assertEquals("GET / HTTP/1.1\r\nHost: example.org\r\nConnection: close\r\n\r\n", forwarded)
+    }
+
+    @Test fun framingHeadersSurviveConnectionNaming() {
+        val req = parse("POST http://example.org/ HTTP/1.1",
+            "Connection: Content-Length, X-Hop\r\nContent-Length: 3\r\nX-Hop: 1\r\n")
+        val forwarded = String(HttpProxyProtocol.forwardHeader(req), Charsets.ISO_8859_1)
+        assertTrue(forwarded.contains("Content-Length: 3\r\n"))
+        assertFalse(forwarded.contains("X-Hop"))
+    }
+
+    @Test fun parsesChunkSizes() {
+        assertEquals(26L, HttpProxyProtocol.parseChunkSize("1a;name=value"))
+        assertEquals(0L, HttpProxyProtocol.parseChunkSize("0"))
+        for (bad in listOf("", "+5", "-5", "0x5", "5 5", "ffffffffffffffff")) {
+            assertBad(400) { HttpProxyProtocol.parseChunkSize(bad) }
+        }
+    }
+
+    @Test fun blankStoredCredentialsFailClosed() {
+        val blank = listOf("Proxy-Authorization" to "Basic " + Base64.getEncoder().encodeToString(":".toByteArray()))
+        assertFalse(HttpProxyProtocol.authenticated(blank, AuthConfig(enabled = true, username = "", password = "")))
     }
 
     private fun assertBad(status: Int, block: () -> Unit) {

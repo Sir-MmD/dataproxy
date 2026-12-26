@@ -24,15 +24,17 @@ import androidx.compose.material.icons.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Router
 import androidx.compose.material.icons.rounded.SettingsEthernet
+import androidx.compose.material.icons.rounded.SignalCellularAlt
+import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
-import androidx.compose.material3.Text
 import androidx.compose.material3.Switch
-import androidx.compose.material3.RadioButton
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -43,6 +45,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -117,24 +120,22 @@ fun ListenAddressScreen(
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Text("Listen address", color = TextSecondary,
-                style = MaterialTheme.typography.titleSmall)
+            SectionTitle("Listen address")
             candidates.forEach { cand ->
                 AddressRow(
                     candidate = cand,
                     selected = cand.address == bindAddress,
                     enabled = canEdit,
-                    onClick = { if (canEdit) viewModel.selectBindAddress(cand.address) },
+                    onClick = { viewModel.selectBindAddress(cand.address) },
                 )
             }
             if (candidates.isEmpty()) {
-                Text("No interfaces enumerated", color = TextMuted,
-                    style = MaterialTheme.typography.bodyMedium)
+                Text(
+                    text = "No interfaces enumerated",
+                    color = TextMuted,
+                    style = MaterialTheme.typography.bodyMedium,
+                )
             }
-
-            Spacer(Modifier.height(4.dp))
-            Text("SOCKS5 proxy", color = TextPrimary,
-                style = MaterialTheme.typography.titleMedium)
             PortField(
                 port = port,
                 label = "SOCKS5 port",
@@ -142,20 +143,30 @@ fun ListenAddressScreen(
                 onChange = viewModel::selectPort,
             )
 
-            Spacer(Modifier.height(4.dp))
-            Text("HTTP proxy", color = TextPrimary,
-                style = MaterialTheme.typography.titleMedium)
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text("Enable HTTP proxy", color = TextPrimary,
-                    style = MaterialTheme.typography.bodyMedium,
-                    modifier = Modifier.weight(1f))
+                Column(modifier = Modifier.weight(1f)) {
+                    SectionTitle("HTTP proxy")
+                    Text(
+                        text = "Same address and login as SOCKS5.",
+                        color = TextSecondary,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+                Spacer(Modifier.width(12.dp))
                 Switch(
                     checked = httpEnabled,
                     onCheckedChange = viewModel::setHttpEnabled,
                     enabled = canEdit,
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = SurfaceLow,
+                        checkedTrackColor = Accent,
+                        uncheckedThumbColor = TextSecondary,
+                        uncheckedTrackColor = SurfaceLow,
+                        uncheckedBorderColor = OutlineStrong,
+                    ),
                 )
             }
             if (httpEnabled) {
@@ -166,42 +177,41 @@ fun ListenAddressScreen(
                     onChange = viewModel::selectHttpPort,
                 )
                 if (port == httpPort) {
-                    HintBanner("HTTP and SOCKS5 ports must be different.", alert = true)
+                    HintBanner(
+                        "SOCKS5 and HTTP can't share a port. Change one of them, " +
+                            "the proxy won't start like this.",
+                        alert = true,
+                    )
                 }
             }
 
-            Spacer(Modifier.height(4.dp))
-            Text("Outbound network", color = TextPrimary,
-                style = MaterialTheme.typography.titleMedium)
-            Text("Both proxy protocols use the selected network for outbound connections.",
-                color = TextSecondary, style = MaterialTheme.typography.bodySmall)
-            for (mode in NetworkMode.entries) {
-                val name = when (mode) {
-                    NetworkMode.CELLULAR -> "SIM / eSIM"
-                    NetworkMode.WIFI -> "Wi-Fi"
-                    NetworkMode.AUTO -> "Auto (Android default)"
-                }
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(if (mode == networkMode) Accent.copy(alpha = 0.08f) else SurfaceMid)
-                        .clickable(enabled = canEdit) { viewModel.selectNetworkMode(mode) }
-                        .padding(horizontal = 12.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    RadioButton(
-                        selected = mode == networkMode,
-                        onClick = { viewModel.selectNetworkMode(mode) },
-                        enabled = canEdit,
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    Text(name, color = TextPrimary, style = MaterialTheme.typography.bodyMedium)
-                }
+            Column(modifier = Modifier.padding(top = 6.dp)) {
+                SectionTitle("Outbound network")
+                Text(
+                    text = "Where traffic leaves the phone, for both SOCKS5 and HTTP.",
+                    color = TextSecondary,
+                    style = MaterialTheme.typography.bodySmall,
+                )
             }
-            Spacer(Modifier.height(10.dp))
+            NetworkMode.entries.forEach { mode ->
+                NetworkModeRow(
+                    mode = mode,
+                    selected = mode == networkMode,
+                    enabled = canEdit,
+                    onClick = { viewModel.selectNetworkMode(mode) },
+                )
+            }
         }
     }
+}
+
+@Composable
+private fun SectionTitle(text: String) {
+    Text(
+        text = text,
+        color = TextPrimary,
+        style = MaterialTheme.typography.titleMedium,
+    )
 }
 
 @Composable
@@ -271,6 +281,61 @@ private fun AddressRow(
     enabled: Boolean,
     onClick: () -> Unit,
 ) {
+    ChoiceRow(
+        icon = when {
+            candidate.isWildcard -> Icons.Rounded.SettingsEthernet
+            candidate.isWifi -> Icons.Rounded.Wifi
+            else -> Icons.Rounded.Router
+        },
+        title = candidate.address,
+        titleFont = FontFamily.Monospace,
+        subtitle = candidate.label,
+        selected = selected,
+        enabled = enabled,
+        onClick = onClick,
+    )
+}
+
+@Composable
+private fun NetworkModeRow(
+    mode: NetworkMode,
+    selected: Boolean,
+    enabled: Boolean,
+    onClick: () -> Unit,
+) {
+    ChoiceRow(
+        icon = when (mode) {
+            NetworkMode.CELLULAR -> Icons.Rounded.SignalCellularAlt
+            NetworkMode.WIFI -> Icons.Rounded.Wifi
+            NetworkMode.AUTO -> Icons.Rounded.SwapVert
+        },
+        title = when (mode) {
+            NetworkMode.CELLULAR -> "Cellular"
+            NetworkMode.WIFI -> "Wi-Fi"
+            NetworkMode.AUTO -> "Auto"
+        },
+        titleFont = FontFamily.Default,
+        subtitle = when (mode) {
+            NetworkMode.CELLULAR -> "Always mobile data, never Wi-Fi"
+            NetworkMode.WIFI -> "Always Wi-Fi, never mobile data"
+            NetworkMode.AUTO -> "Whichever network Android is using"
+        },
+        selected = selected,
+        enabled = enabled,
+        onClick = onClick,
+    )
+}
+
+@Composable
+private fun ChoiceRow(
+    icon: ImageVector,
+    title: String,
+    titleFont: FontFamily,
+    subtitle: String,
+    selected: Boolean,
+    enabled: Boolean,
+    onClick: () -> Unit,
+) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -285,11 +350,6 @@ private fun AddressRow(
             .padding(horizontal = 14.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        val icon = when {
-            candidate.isWildcard -> Icons.Rounded.SettingsEthernet
-            candidate.isWifi -> Icons.Rounded.Wifi
-            else -> Icons.Rounded.Router
-        }
         Icon(
             imageVector = icon,
             contentDescription = null,
@@ -299,16 +359,16 @@ private fun AddressRow(
         Spacer(Modifier.width(12.dp))
         Column(modifier = Modifier.weight(1f)) {
             Text(
-                text = candidate.address,
+                text = title,
                 color = TextPrimary,
                 style = MaterialTheme.typography.bodyLarge.copy(
-                    fontFamily = FontFamily.Monospace,
+                    fontFamily = titleFont,
                     fontWeight = FontWeight.Medium,
                     fontSize = 15.sp,
                 ),
             )
             Text(
-                text = candidate.label,
+                text = subtitle,
                 color = TextSecondary,
                 style = MaterialTheme.typography.labelMedium,
             )
@@ -326,6 +386,9 @@ private fun PortField(
 ) {
     var text by remember { mutableStateOf(port.toString()) }
     LaunchedEffect(port) { text = port.toString() }
+    // Only a valid number is saved, so whenever the text is not one, say which
+    // port is really in effect instead of letting the field imply otherwise.
+    val invalid = text.toIntOrNull() !in 1..65535
 
     OutlinedTextField(
         value = text,
@@ -334,6 +397,10 @@ private fun PortField(
             text.toIntOrNull()?.takeIf { it in 1..65535 }?.let(onChange)
         },
         label = { Text(label) },
+        isError = invalid,
+        supportingText = if (invalid) {
+            { Text("Must be 1 to 65535. Still using $port.") }
+        } else null,
         singleLine = true,
         enabled = enabled,
         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
@@ -346,6 +413,11 @@ private fun PortField(
             focusedBorderColor = Accent,
             unfocusedBorderColor = OutlineStrong,
             disabledBorderColor = OutlineSoft,
+            errorBorderColor = Danger,
+            errorLabelColor = Danger,
+            errorCursorColor = Danger,
+            errorSupportingTextColor = Danger,
+            errorTextColor = TextPrimary,
             focusedLabelColor = Accent,
             unfocusedLabelColor = TextSecondary,
             cursorColor = Accent,
